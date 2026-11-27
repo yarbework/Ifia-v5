@@ -11,56 +11,28 @@ import {
   View,
 } from 'react-native';
 import { StatusBar as ExpoStatusBar } from 'expo-status-bar';
-import {
-  AlertTriangle,
-  Crown,
-  RefreshCw,
-  ScanFace,
-  ShoppingBag,
-  SlidersHorizontal,
-} from 'lucide-react-native';
+import { AlertTriangle, Crown, RefreshCw } from 'lucide-react-native';
 
+import {
+  fetchRemoteEntitlement,
+  syncDailyBiometricsToCloud,
+} from './src/api/cloudSync';
+import {
+  hasRequiredPermissions,
+  syncHealthConnectMetrics,
+} from './src/api/healthConnect';
 import { AppTab, BottomNavBar } from './src/components/BottomNavBar';
 import { GlassCard } from './src/components/GlassCard';
+import { CameraScanScreen } from './src/screens/CameraScanScreen';
 import { DashboardScreen } from './src/screens/DashboardScreen';
-import { useHealthStore } from './src/store/useHealthStore';
+import { ProfileScreen } from './src/screens/ProfileScreen';
+import { StoreScreen } from './src/screens/StoreScreen';
+import { computeRadianceScore, useHealthStore } from './src/store/useHealthStore';
 import { COLORS, RADIUS, SPACING } from './src/theme/theme';
 
-
-type PendingTab = Exclude<AppTab, 'dashboard'>;
-
-const MODULE_PREVIEWS: Record<
-  PendingTab,
-  {
-    stepLabel: string;
-    title: string;
-    description: string;
-    Icon: React.ComponentType<{ size: number; color: string; strokeWidth?: number }>;
-  }
-> = {
-  scan: {
-    stepLabel: 'STEP 4 · BIO-SCAN MODULE',
-    title: 'Dual Skin & Stress Scanner',
-    description:
-      'Front-camera lighting/alignment surface analysis paired with the 60-second rear-camera PPG HRV fallback.',
-    Icon: ScanFace,
-  },
-  store: {
-    stepLabel: 'STEP 5 · PREDICTIVE STOREFRONT',
-    title: 'Adaptive Skincare & Subscriptions',
-    description:
-      'Dynamic 30-day barrier kits, Inner Autumn triggers, and manual Telebirr/CBE receipt upload verification.',
-    Icon: ShoppingBag,
-  },
-  profile: {
-    stepLabel: 'STEP 3 · WEARABLE & ALERTS',
-    title: 'Health Connect & Offline Alerts',
-    description:
-      'Google Health Connect sync (sleep, steps, heart rate), offline recovery notifications, and account settings.',
-    Icon: SlidersHorizontal,
-  },
-};
-
+// ============================================================================
+// 1. ROOT ERROR BOUNDARY
+// ============================================================================
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -78,7 +50,10 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
   };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { hasError: true, errorMessage: error.message || 'Unexpected render failure.' };
+    return {
+      hasError: true,
+      errorMessage: error.message || 'Unexpected render failure.',
+    };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
@@ -96,7 +71,7 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
 
     return (
       <SafeAreaView style={styles.fallbackRoot}>
-        <ExpoStatusBar style="light" />
+        <ExpoStatusBar style="light"/>
         <GlassCard variant="highlighted" style={styles.errorCard}>
           <AlertTriangle size={28} color={COLORS.vulnerable} />
           <Text style={styles.errorTitle}>Session Interrupted</Text>
@@ -114,6 +89,9 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
   }
 }
 
+// ============================================================================
+// 2. BRANDED TOP HEADER
+// ============================================================================
 
 interface BrandHeaderProps {
   isPremium: boolean;
@@ -154,35 +132,9 @@ const BrandHeader: React.FC<BrandHeaderProps> = ({
   );
 };
 
-interface PendingModuleViewProps {
-  tab: PendingTab;
-  onReturnHome: () => void;
-}
-
-const PendingModuleView: React.FC<PendingModuleViewProps> = ({ tab, onReturnHome }) => {
-  const { stepLabel, title, description, Icon } = MODULE_PREVIEWS[tab];
-
-  return (
-    <View style={styles.centerPane}>
-      <GlassCard variant="highlighted" style={styles.previewCard}>
-        <View style={styles.previewIconWrap}>
-          <Icon size={24} color={COLORS.primary} strokeWidth={1.8} />
-        </View>
-        <Text style={styles.eyebrow}>{stepLabel}</Text>
-        <Text style={styles.placeholderTitle}>{title}</Text>
-        <Text style={styles.placeholderBody}>{description}</Text>
-
-        <Pressable
-          onPress={onReturnHome}
-          style={({ pressed }) => [styles.backHomeBtn, pressed && styles.pressed]}
-        >
-          <Text style={styles.backHomeText}>Back to Glow Dashboard</Text>
-        </Pressable>
-      </GlassCard>
-    </View>
-  );
-};
-
+// ============================================================================
+// 3. MAIN APPLICATION SHELL
+// ============================================================================
 
 function IfiaAppShell() {
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
@@ -193,7 +145,7 @@ function IfiaAppShell() {
   const isPremium = useHealthStore((s) => s.isPremium);
   const paymentStatus = useHealthStore((s) => s.paymentStatus);
 
-  // Wait for AsyncStorage state rehydration before rendering telemetry
+  // 1. Wait for persisted AsyncStorage state before rendering telemetry
   useEffect(() => {
     if (!useHealthStore.persist) {
       setIsHydrated(true);
@@ -211,7 +163,68 @@ function IfiaAppShell() {
     return unsubscribe;
   }, []);
 
-  // Intercept Android hardware Back button to return to Dashboard from sub-tabs
+  // 2. Silent startup sync: Health Connect -> Zustand -> Supabase Cloud Backup + Entitlement
+  useEffect(() => {
+    if (!isHydrated) return;
+
+    let cancelled = false;
+
+    const syncEntitlement = async () => {
+      try {
+        const entitlement = await fetchRemoteEntitlement();
+        if (entitlement.synced && !cancelled) {
+          useHealthStore.getState().setPaymentStatus(entitlement.paymentStatus);
+        }
+      } catch {
+        // Offline-first: keep cached local entitlement
+      }
+    };
+
+    const syncWearableThenBackup = async () => {
+      try {
+        const granted = await hasRequiredPermissions();
+        if (granted && !cancelled) {
+          const result = await syncHealthConnectMetrics();
+          if (result.success && !cancelled) {
+            const current = useHealthStore.getState();
+            current.setBiometrics({
+              sleepHours: result.sleepHours ?? current.sleepHours,
+              stepCount: result.stepCount ?? current.stepCount,
+              restingHr: result.restingHr ?? current.restingHr,
+              hrvRmssd: result.hrvRmssd ?? current.hrvRmssd,
+              healthConnectSynced: true,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal: proceed with locally stored biometrics
+      }
+
+      if (cancelled) return;
+
+      try {
+        const latest = useHealthStore.getState();
+        await syncDailyBiometricsToCloud({
+          sleepHours: latest.sleepHours,
+          stepCount: latest.stepCount,
+          waterMl: latest.waterMl,
+          hrvRmssd: latest.hrvRmssd,
+          restingHr: latest.restingHr,
+          radianceScore: computeRadianceScore(latest),
+        });
+      } catch {
+        // Offline-first: ignore transient network failures silently
+      }
+    };
+
+    void Promise.all([syncEntitlement(), syncWearableThenBackup()]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydrated]);
+
+  // 3. Intercept Android hardware Back button to return to Dashboard from secondary tabs
   useEffect(() => {
     if (Platform.OS !== 'android') return;
 
@@ -229,7 +242,7 @@ function IfiaAppShell() {
   if (!isHydrated) {
     return (
       <View style={styles.splashRoot}>
-        <ExpoStatusBar style="light"  />
+        <ExpoStatusBar style="light" />
         <Text style={styles.splashBrand}>ifia</Text>
         <ActivityIndicator size="small" color={COLORS.primary} style={styles.splashSpinner} />
       </View>
@@ -241,14 +254,11 @@ function IfiaAppShell() {
       case 'dashboard':
         return <DashboardScreen onNavigate={setActiveTab} />;
       case 'scan':
-        // Step 4: Replace with <CameraScanScreen onNavigate={setActiveTab} />
-        return <PendingModuleView tab="scan" onReturnHome={() => setActiveTab('dashboard')} />;
+        return <CameraScanScreen onNavigate={setActiveTab} />;
       case 'store':
-        // Step 5: Replace with <StoreScreen onNavigate={setActiveTab} />
-        return <PendingModuleView tab="store" onReturnHome={() => setActiveTab('dashboard')} />;
+        return <StoreScreen />;
       case 'profile':
-        // Step 3: Replace with <ProfileScreen onNavigate={setActiveTab} />
-        return <PendingModuleView tab="profile" onReturnHome={() => setActiveTab('dashboard')} />;
+        return <ProfileScreen />;
     }
   };
 
@@ -277,6 +287,9 @@ export default function App() {
   );
 }
 
+// ============================================================================
+// 4. STYLES
+// ============================================================================
 
 const ANDROID_TOP_INSET =
   Platform.OS === 'android' ? (StatusBar.currentHeight ?? 28) + 6 : 0;
@@ -357,59 +370,6 @@ const styles = StyleSheet.create({
   },
   stage: {
     flex: 1,
-  },
-  centerPane: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: SPACING.lg,
-  },
-  previewCard: {
-    width: '100%',
-    gap: SPACING.xs,
-  },
-  previewIconWrap: {
-    width: 46,
-    height: 46,
-    borderRadius: RADIUS.pill,
-    backgroundColor: COLORS.glassHighlight,
-    borderWidth: 1,
-    borderColor: COLORS.glassBorderGold,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 6,
-  },
-  eyebrow: {
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 1.5,
-    color: COLORS.secondary,
-  },
-  placeholderTitle: {
-    fontSize: 20,
-    fontWeight: '500',
-    color: COLORS.primary,
-  },
-  placeholderBody: {
-    fontSize: 13,
-    lineHeight: 20,
-    color: COLORS.textMuted,
-    marginTop: 2,
-  },
-  backHomeBtn: {
-    marginTop: SPACING.md,
-    alignSelf: 'flex-start',
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    borderRadius: RADIUS.sm,
-    borderWidth: 1,
-    borderColor: COLORS.glassBorderGold,
-    backgroundColor: 'rgba(17, 28, 36, 0.55)',
-  },
-  backHomeText: {
-    fontSize: 12.5,
-    fontWeight: '600',
-    color: COLORS.primary,
   },
   errorCard: {
     width: '100%',
